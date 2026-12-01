@@ -62,7 +62,7 @@
     TW.quality.level = TW.qf('q', coarse ? 0 : 1) | 0;
     TW.quality.dprCap = coarse ? 1.5 : 2;
     if (TW.q.has('scale')) { TW.quality.scale = TW.qf('scale', 1); TW.quality.auto = false; }
-    else if (software) { TW.quality.scale = 1; TW.quality.auto = false; }
+    else if (software) { TW.quality.scale = 0.5; TW.quality.level = Math.min(TW.quality.level, 0); TW.isSoftwareGL = true; }   // CPU rasteriser: cheapest tier, small target, ladder on
     else TW.quality.scale = coarse ? 0.7 : 0.85;
 
     gl.enable(gl.DEPTH_TEST); gl.depthFunc(gl.LEQUAL); gl.enable(gl.CULL_FACE); gl.cullFace(gl.BACK); gl.disable(gl.BLEND);
@@ -114,14 +114,14 @@
       safe('audio.setMuted', () => TW.audio.setMuted && TW.audio.setMuted(true));
     }
     let last = performance.now(), acc = 0, accN = 0, slow = 0, fast = 0, cap = 1, capHold = 180, capped = false, capRef = null;
-    const floorScale = TW.isTouch ? 0.6 : 0.62;   // below this the picture visibly falls apart: drop effects first
+    const floorScale = TW.isSoftwareGL ? 0.4 : TW.isTouch ? 0.6 : 0.62;   // below this the picture visibly falls apart: drop effects first
     // ---- frame pacing: on 90/120/144/165 Hz displays render every 2nd (3rd) vsync, i.e. ~60-83 fps, instead of
     // burning the GPU (and the battery) on frames the eye cannot use. ?fps=0 disables, ?fps=N sets the target.
     const fpsTarget = TW.qf('fps', 60);
     let vsyncMs = 1000 / 60, vsN = 0, vsAcc = 0, vsSlow = 0, skipN = 1, skipK = 0, lastV = last;
     // half rate: a GPU that cannot hold ~60 fps even at the resolution floor runs at a STEADY half rate (30 fps on a
     // 60 Hz screen) instead of an uneven 32-45 that judders, and spends the doubled budget on sharpness again
-    let halfRate = false;
+    let halfRate = false, halfFrom = null;   // halfFrom: the configuration that could not hold full rate
     // ---- GPU timer: what the frame really costs the GPU, independent of vsync, rAF caps and the compositor. With it the
     // resolution follows the GPU's actual load (no guessing from frame intervals, no pumping). Without it (Safari,
     // Firefox) the interval-based ladder below is used as before.
@@ -140,7 +140,7 @@
         if (!disjoint && ns > 0) { gpuAcc += ns / 1e6; gpuN++; }
         gpuStall = 0;
       }
-      if (qLive.length > 8 && ++gpuStall > 120) { gpuOK = false; qLive.forEach((q) => gl.deleteQuery(q)); qLive.length = 0; }   // results never arrive: fall back
+      if (qLive.length > 8 && ++gpuStall > 120) { gpuOK = false; halfRate = false; qLive.forEach((q) => gl.deleteQuery(q)); qLive.length = 0; }   // results never arrive: fall back (full rate, interval ladder)
     }
     const setScale = (v) => { TW.quality.scale = Math.max(floorScale, Math.min(1, Math.round(v * 20) / 20)); };
     // ---- idle: while paused nothing moves, so after a few frames the last picture is simply kept on screen
@@ -155,7 +155,7 @@
           const wm = vsAcc; vsN = 0;
           if (wm < vsyncMs * 1.15) { vsyncMs += (wm - vsyncMs) * (wm < vsyncMs ? 1 : 0.2); vsSlow = 0; }
           else if ((gpuOK && TW.stats.gpuMs > 0 && TW.stats.gpuMs < wm * 0.5) || ++vsSlow > 20) { vsyncMs = wm; vsSlow = 0; }   // the display really is slower now
-          skipN = fpsTarget > 0 ? Math.max(1, Math.round((1000 / fpsTarget) / vsyncMs)) : 1;
+          skipN = fpsTarget > 0 ? Math.max(1, Math.floor((1000 / fpsTarget) / vsyncMs + 0.1)) : 1;
         } } }
       const skipT = skipN * (halfRate ? 2 : 1);
       if (skipT > 1 && TW.stats.frames > 3) { if (++skipK < skipT) return; skipK = 0; }
@@ -213,7 +213,7 @@
         const useGpu = gpuOK && gpuN >= 10;
         if (useGpu) { TW.stats.gpuMs = Math.round(gpuAcc / gpuN * 10) / 10; gpuAcc = 0; gpuN = 0; }
         TW.stats.vsyncMs = Math.round(vsyncMs * 10) / 10; TW.stats.halfRate = halfRate; TW.stats.timer = gpuOK;
-        if (useGpu && TW.quality.auto && S.frame > 90 && S.phase !== 'title' && document.visibilityState !== 'hidden') governGpu(TW.stats.gpuMs);
+        if (useGpu && TW.quality.auto && S.frame > 90 && document.visibilityState !== 'hidden') governGpu(TW.stats.gpuMs);
         if (probe) probe.textContent = TW.stats.fps + ' fps  ' + TW.stats.frameMs + ' ms' + (gpuOK ? '  gpu ' + (TW.stats.gpuMs || 0) + ' ms' : '') + (halfRate ? '  (half rate)' : '') + '   scale ' + TW.quality.scale.toFixed(2) + '   tier ' + TW.quality.level + (capped ? '   (frame-capped)' : '') + '   canvas ' + canvas.width + 'x' + canvas.height + '\n' + TW.stats.renderer.slice(0, 90) + (TW.caps.floatRT ? '' : '  [no float targets]') + (TW.stats.errors ? '   errors ' + TW.stats.errors : '') + (TW.shaderErrors ? '\nshader errors: ' + TW.shaderErrorNames.slice(0, 6).join(', ') : '');
         if (!useGpu && TW.quality.auto && S.frame > 90 && S.phase !== 'title' && document.visibilityState !== 'hidden') {
           if (ms > (TW.isTouch ? 23 : 20.5)) { slow++; fast = 0; } else if (ms < 17.2) { fast++; slow = 0; capRef = null; } else { slow = 0; fast = 0; }
@@ -239,22 +239,31 @@
     // the cheaper shading tier, then resolution to the floor, then steady half rate. Up: the same ladder in reverse,
     // only with clear headroom and a cool-down, so the picture never pumps.
     function governGpu(g) {
-      const Q = TW.quality, frameT = vsyncMs * skipN * (halfRate ? 2 : 1), budget = frameT * 0.82;
+      const Q = TW.quality, fullT = vsyncMs * skipN, frameT = fullT * (halfRate ? 2 : 1), budget = frameT * 0.82;
       if (gHold > 0) { gHold--; return; }
       if (g > budget) { gSlow++; gFast = 0; } else if (g < budget * 0.6) { gFast++; gSlow = 0; } else { gSlow = 0; gFast = 0; }
-      const lastStep = TW.quality.level === 0 && TW.quality.scale <= floorScale + 0.001 && halfRate;
-      if (gSlow >= (lastStep ? 4 : 2)) {   // (shrinking the canvas itself is the last resort: only for sustained overload)
+      // half rate is not a one-way door: predict what the configuration that failed would cost now (cost ~ scene
+      // pixels; tier 1 ~1.5x tier 0) and go back to full rate - and to that configuration - as soon as it would fit
+      if (halfRate && halfFrom) {
+        const pred = g * (halfFrom.scale * halfFrom.scale) / (Q.scale * Q.scale) * (halfFrom.level > Q.level ? 1.5 : halfFrom.level < Q.level ? 1 / 1.5 : 1);
+        if (pred < fullT * 0.82 * 0.85) {
+          halfRate = false; Q.scale = halfFrom.scale;
+          if (Q.level !== halfFrom.level) { Q.level = halfFrom.level; autoL0 = Q.level === 0; if (TW.ocean && TW.ocean.setShaderQuality) TW.ocean.setShaderQuality(Q.level); }
+          halfFrom = null; gSlow = 0; gFast = 0; gHold = 2; return;
+        }
+      }
+      const atFloor = Q.level === 0 && Q.scale <= floorScale + 0.001;
+      if (gSlow >= (atFloor ? 4 : 2)) {   // sustained overload before the big steps (half rate, smaller canvas)
         gSlow = 0; gHold = 1;
         const want = Q.scale * Math.sqrt(budget / g);   // cost ~ pixels: aim straight for the budget, never more than 0.15 at once
         if (Q.level > 0 && Q.scale > 0.76) setScale(Math.max(0.75, Math.min(Q.scale - 0.05, Math.max(want, Q.scale - 0.15))));
         else if (Q.level > 0) { Q.level = 0; autoL0 = true; if (TW.ocean && TW.ocean.setShaderQuality) TW.ocean.setShaderQuality(0); }
         else if (Q.scale > floorScale + 0.001) setScale(Math.min(Q.scale - 0.05, Math.max(want, Q.scale - 0.15)));
-        else if (!halfRate && fpsTarget >= 50 && frameT < 20) { halfRate = true; gHold = 3; }
+        else if (!halfRate && fpsTarget >= 50 && fullT < 20) { halfRate = true; halfFrom = { scale: Q.scale, level: Q.level }; gHold = 3; }
         else if ((Q.canvasK || 1) > 0.75) Q.canvasK = (Q.canvasK || 1) - 0.12;
       } else if (gFast >= 4) {
         gFast = 0; gHold = 2;
         if ((Q.canvasK || 1) < 1) Q.canvasK = Math.min(1, (Q.canvasK || 1) + 0.12);
-        else if (halfRate && g < frameT * 0.5 * 0.55) halfRate = false;                          // the full rate would fit again
         else if (Q.scale < 0.999 && (Q.level > 0 || Q.scale < 0.75 || !autoL0)) setScale(Q.scale + 0.05);
         else if (autoL0 && Q.level === 0 && g < budget * 0.45) { Q.level = 1; autoL0 = false; if (TW.ocean && TW.ocean.setShaderQuality) TW.ocean.setShaderQuality(1); }
         else if (Q.scale < 0.999) setScale(Q.scale + 0.05);
