@@ -123,6 +123,13 @@
     env.view = buf.subarray(0, 16); env.proj = buf.subarray(16, 32); env.viewProj = buf.subarray(32, 48); env.invViewProj = buf.subarray(48, 64);
     env.sceneW = 1; env.sceneH = 1; // size of the scene render target; set by TW.post.resize via env.setSceneSize
     env.setSceneSize = function (w, h) { env.sceneW = w; env.sceneH = h; };
+    // ---- temporal AA support: unjittered matrices of this and the previous frame, the boat's model matrix now and a
+    // frame ago (it moves with its own motion), and this frame's sub-pixel jitter (Halton 2,3), in scene-uv units
+    env.vpNJ = M.create(); env.invVPNJ = M.create(); env.prevVPNJ = M.create();
+    env.boatCur = M.create(); env.boatPrev = M.create(); env.boatInv = M.create();
+    env.jitterUV = [0, 0]; env.hasPrev = false;
+    let jitN = 0;
+    const halton = (i, b) => { let f = 1, r = 0; while (i > 0) { f /= b; r += f * (i % b); i = Math.floor(i / b); } return r; };
 
     // look-dev outputs (linear HDR radiance), readable by JS modules too
     env.look = { moonDir: [0, 1, 0], moonColor: [0, 0, 0], sunDir: [0, 1, 0], sunColor: [0, 0, 0], ambient: [0, 0, 0], fogColor: [0, 0, 0], fogDensity: 0.001 };
@@ -159,6 +166,22 @@
       const aspect = env.sceneW / Math.max(1, env.sceneH);
       M.lookAt(env.view, cam.pos, cam.target, cam.up);
       M.perspective(env.proj, (cam.fov * Math.PI) / 180, aspect, cam.near, cam.far);
+      // previous frame (for reprojection), then this frame's unjittered matrices
+      env.prevVPNJ.set(env.vpNJ); env.boatPrev.set(env.boatCur);
+      env.hasPrev = jitN > 0;
+      M.multiply(env.vpNJ, env.proj, env.view);
+      M.invert(env.invVPNJ, env.vpNJ);
+      TW.boatMatrix(env.boatCur); M.invert(env.boatInv, env.boatCur);
+      if (!env.hasPrev) { env.prevVPNJ.set(env.vpNJ); env.boatPrev.set(env.boatCur); }
+      // sub-pixel jitter (only while the post chain runs temporal AA): the scene is rendered shifted by a different
+      // fraction of a pixel every frame, so accumulating frames recovers detail finer than the scene resolution
+      const taa = TW.post && TW.post.taaOn && TW.post.taaOn();
+      jitN = (jitN % 16) + 1;
+      if (taa) {
+        const jx = halton(jitN, 2) - 0.5, jy = halton(jitN, 3) - 0.5;
+        env.jitterUV[0] = jx / env.sceneW; env.jitterUV[1] = jy / env.sceneH;
+        env.proj[8] -= 2 * env.jitterUV[0]; env.proj[9] -= 2 * env.jitterUV[1];   // clip.x += d*z_view = -d*w  ->  ndc += 2*jitterUV
+      } else { env.jitterUV[0] = 0; env.jitterUV[1] = 0; }
       M.multiply(env.viewProj, env.proj, env.view);
       M.invert(env.invViewProj, env.viewProj);
 
@@ -225,7 +248,8 @@
 
     // Project a world point to scene-target pixel coords (for DOM overlays). Returns [x01, y01(top=0), w] (w<=0: behind camera)
     env.project = function (p) {
-      const m = env.viewProj, x = p[0], y = p[1], z = p[2];
+      // unjittered: DOM markers and light-shaft origins must not shimmer with the TAA jitter
+      const m = env.vpNJ, x = p[0], y = p[1], z = p[2];
       const w = m[3] * x + m[7] * y + m[11] * z + m[15];
       const cx = (m[0] * x + m[4] * y + m[8] * z + m[12]) / w, cy = (m[1] * x + m[5] * y + m[9] * z + m[13]) / w;
       return [cx * 0.5 + 0.5, 0.5 - cy * 0.5, w];

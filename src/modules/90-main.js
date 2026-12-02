@@ -114,7 +114,10 @@
       safe('audio.setMuted', () => TW.audio.setMuted && TW.audio.setMuted(true));
     }
     let last = performance.now(), acc = 0, accN = 0, slow = 0, fast = 0, cap = 1, capHold = 180, capped = false, capRef = null;
-    const floorScale = TW.isSoftwareGL ? 0.4 : TW.isTouch ? 0.6 : 0.62;   // below this the picture visibly falls apart: drop effects first
+    // below this the picture visibly falls apart: drop effects first. With temporal AA the accumulated jitter recovers
+    // detail, so a 0.5 scene still reads sharper than a shrunken canvas (which blurs everything, UI-adjacent edges too)
+    const taaOn = !!(TW.post && TW.post.taaOn && TW.post.taaOn());
+    const floorScale = TW.isSoftwareGL ? 0.4 : taaOn ? 0.5 : TW.isTouch ? 0.6 : 0.62;
     // ---- frame pacing: on 90/120/144/165 Hz displays render every 2nd (3rd) vsync, i.e. ~60-83 fps, instead of
     // burning the GPU (and the battery) on frames the eye cannot use. ?fps=0 disables, ?fps=N sets the target.
     const fpsTarget = TW.qf('fps', 60);

@@ -30,6 +30,7 @@
     let pPre = null, pTensor = null, pBlur = null, pFlow = null, pDown0 = null, pDown = null, pUp = null, pRays = null, rayT = null;
     const pKuwa = [null, null, null], pComp = [null, null];
     let canvasW = 2, canvasH = 2, sceneScale = 1;
+    const taa = { want: false, on: true, comp: null, hist: null, prog: null, out: null, cur: 0, valid: false };
 
     // --------------------------------------------------------------------------
     // GLSL
@@ -262,6 +263,95 @@ void main(){
   s += (T(-1.0, 0.0) + T(1.0, 0.0) + T(0.0, -1.0) + T(0.0, 1.0))*2.0;
   s += T(-1.0, -1.0) + T(1.0, -1.0) + T(-1.0, 1.0) + T(1.0, 1.0);
   o = vec4(mix(texture(uBase, vUV).rgb, s*0.0625, uMix), 1.0);
+}`;
+
+
+    // ---- temporal AA / upscaling (TAAU) ---------------------------------------------------------------------------
+    // The scene is rendered with a different sub-pixel jitter every frame (TW.env.jitterUV). The composite is drawn
+    // un-jittered at canvas resolution into `comp`; this pass reprojects last frame's result (camera motion from the
+    // depth buffer, the skiff with its own rigid motion), clips it to the current neighbourhood (variance clipping in
+    // YCoCg, so moving water / rain cannot ghost) and blends ~1/10 of the new frame in. Over a few frames the jitter
+    // fills in detail finer than the scene's own pixels: edges are clean and a 0.6-0.75 render reads close to native.
+    const FS_TAA = `
+#include <env>
+#include <noise>
+in vec2 vUV; out vec4 o;
+uniform sampler2D uCur; uniform sampler2D uHist; uniform sampler2D uDepth;
+uniform mat4 uInvVP; uniform mat4 uPrevVP; uniform mat4 uBoatInv; uniform mat4 uBoatPrev;
+uniform vec4 uT;    // xy = scene-uv jitter of this frame, z = 1 when the history is valid, w = base blend
+uniform vec4 uPx;   // xy = 1/canvas size, zw = canvas size
+vec3 toY(vec3 c){ return vec3(dot(c, vec3(0.25, 0.5, 0.25)), dot(c, vec3(0.5, 0.0, -0.5)), dot(c, vec3(-0.25, 0.5, -0.25))); }
+vec3 fromY(vec3 y){ return vec3(y.x + y.y - y.z, y.x + y.z, y.x - y.y - y.z); }
+// 5-tap Catmull-Rom (bilinear-optimised): a sharp history fetch, so the accumulation does not soften every frame
+vec3 histCR(vec2 uv){
+  vec2 sp = uv*uPx.zw; vec2 tp = floor(sp - 0.5) + 0.5; vec2 f = sp - tp;
+  vec2 w0 = f*(-0.5 + f*(1.0 - 0.5*f)), w1 = 1.0 + f*f*(-2.5 + 1.5*f), w2 = f*(0.5 + f*(2.0 - 1.5*f)), w3 = f*f*(-0.5 + 0.5*f);
+  vec2 w12 = w1 + w2; vec2 tc12 = (tp + w2/w12)*uPx.xy, tc0 = (tp - 1.0)*uPx.xy, tc3 = (tp + 2.0)*uPx.xy;
+  vec3 r = texture(uHist, vec2(tc12.x, tc0.y)).rgb*(w12.x*w0.y)
+         + texture(uHist, vec2(tc0.x, tc12.y)).rgb*(w0.x*w12.y) + texture(uHist, tc12).rgb*(w12.x*w12.y) + texture(uHist, vec2(tc3.x, tc12.y)).rgb*(w3.x*w12.y)
+         + texture(uHist, vec2(tc12.x, tc3.y)).rgb*(w12.x*w3.y);
+  float ws = w12.x*w0.y + w0.x*w12.y + w12.x*w12.y + w3.x*w12.y + w12.x*w3.y;
+  return max(r/ws, vec3(0.0));
+}
+void main(){
+  // neighbourhood statistics of the new frame: a plus-shaped 5-tap (texelFetch, no filtering)
+  ivec2 ip = ivec2(gl_FragCoord.xy), lim = ivec2(uPx.zw) - 1;
+  vec3 c = texelFetch(uCur, ip, 0).rgb;
+  vec3 y0 = toY(c);
+  vec3 y1 = toY(texelFetch(uCur, clamp(ip + ivec2(1, 0), ivec2(0), lim), 0).rgb), y2 = toY(texelFetch(uCur, clamp(ip - ivec2(1, 0), ivec2(0), lim), 0).rgb);
+  vec3 y3 = toY(texelFetch(uCur, clamp(ip + ivec2(0, 1), ivec2(0), lim), 0).rgb), y4 = toY(texelFetch(uCur, clamp(ip - ivec2(0, 1), ivec2(0), lim), 0).rgb);
+  vec3 m1 = (y0 + y1 + y2 + y3 + y4)*0.2, m2 = (y0*y0 + y1*y1 + y2*y2 + y3*y3 + y4*y4)*0.2;
+  vec3 cmin = min(y0, min(min(y1, y2), min(y3, y4))), cmax = max(y0, max(max(y1, y2), max(y3, y4)));
+  vec3 sd = sqrt(abs(m2 - m1*m1));
+  // where was this pixel last frame?
+  float d = texture(uDepth, vUV + uT.xy).r;
+  vec4 P = uInvVP*vec4(vUV*2.0 - 1.0, d*2.0 - 1.0, 1.0); P /= P.w;
+  vec3 Pp = P.xyz;
+  vec3 L = (uBoatInv*vec4(P.xyz, 1.0)).xyz;   // inside the skiff's box: it moved with the skiff, not with the world
+  if (d < 1.0 && all(lessThan(abs(L - vec3(0.0, 3.2, 0.0)), vec3(3.4, 5.2, 4.0)))) Pp = (uBoatPrev*vec4(L, 1.0)).xyz;
+  vec4 pc = uPrevVP*vec4(Pp, 1.0); vec2 pu = pc.xy/pc.w*0.5 + 0.5;
+  bool off = pc.w <= 0.0 || any(lessThan(pu, vec2(0.0))) || any(greaterThan(pu, vec2(1.0)));
+  vec3 h = histCR(pu);
+  // clip the history to the current neighbourhood (box from mean +- 1.25 sigma, inside the min/max)
+  vec3 hy = toY(h);
+  // the box is looser where the reprojection is short (sub-pixel to a few pixels: rotating sail, rigging, rolling
+  // hull - history there is still the right object) and tight where things moved far (where ghosts would come from)
+  float spd0 = length((pu - vUV)*uPx.zw);
+  float g = mix(2.0, 1.0, clamp(spd0/6.0, 0.0, 1.0));
+  vec3 bmin = m1 - g*sd, bmax = m1 + g*sd;
+  bmin = max(bmin, cmin - 0.02); bmax = min(bmax, cmax + 0.02);
+  vec3 ctr = 0.5*(bmax + bmin), ext = max(0.5*(bmax - bmin), vec3(1e-4));
+  vec3 v = hy - ctr; vec3 a = abs(v/ext); float mx = max(a.x, max(a.y, a.z));
+  if (mx > 1.0) hy = ctr + v/mx;
+  h = fromY(hy);
+  // blend: more of the new frame when the pixel moved far (fresh disocclusions) or there is no history
+  float speed = length((pu - vUV)*uPx.zw);
+  float alpha = mix(uT.w, 0.33, clamp(speed/24.0, 0.0, 1.0));
+  // a thin bright feature that is new this frame (a rain streak, a spark, the bolt) is taken as it is, not averaged
+  // away by the history: it is gone next frame anyway
+  // (only an isolated bright pixel - brighter than its own neighbourhood mean - not one side of an ordinary edge)
+  alpha = max(alpha, clamp((y0.x - max(hy.x, m1.x) - 0.03)*5.0, 0.0, 0.7));
+  if (off || uT.z < 0.5) alpha = 1.0;
+  // luminance weighting (anti-flicker on sparks and glints)
+  float wc = alpha/(1.0 + y0.x), wh = (1.0 - alpha)/(1.0 + hy.x);
+  // the history is 8-bit: round it stochastically (noise that changes every frame), so a slow 1/10 blend never sticks
+  // a value one step short of its target
+  float rn = textureLod(uNoiseTex, gl_FragCoord.xy/256.0 + uT.xy*vec2(9137.0, 7411.0), 0.0).a - 0.5;
+  o = vec4((c*wc + h*wh)/(wc + wh) + rn/255.0, 1.0);
+}`;
+    // output: history -> canvas, a light RCAS-style sharpen (limited to the local range) and 8-bit dither
+    const FS_TAA_OUT = `
+#include <noise>
+in vec2 vUV; out vec4 o; uniform sampler2D uTex; uniform vec4 uPx; uniform float uSharp;
+void main(){
+  vec3 c = texture(uTex, vUV).rgb;
+  vec3 n = texture(uTex, vUV + vec2(0.0, uPx.y)).rgb, s = texture(uTex, vUV - vec2(0.0, uPx.y)).rgb;
+  vec3 e = texture(uTex, vUV + vec2(uPx.x, 0.0)).rgb, w = texture(uTex, vUV - vec2(uPx.x, 0.0)).rgb;
+  vec3 mn = min(min(min(n, s), min(e, w)), c), mx = max(max(max(n, s), max(e, w)), c);
+  vec3 r = clamp(c + (c - (n + s + e + w)*0.25)*uSharp, mn, mx);
+  vec2 dq = gl_FragCoord.xy/256.0;
+  float dn = textureLod(uNoiseTex, dq + vec2(0.13, 0.71), 0.0).a - textureLod(uNoiseTex, dq + vec2(0.66, 0.29), 0.0).a;
+  o = vec4(r + dn/255.0, 1.0);
 }`;
 
     // ---- composite (canvas resolution) -------------------------------------------
@@ -523,6 +613,7 @@ void main(){
       hdrOK = !!TW.caps.floatRT && !TW.q.has('nofloat');
       const mk = (w, h, o) => TW.glx.target(w, h, { hdr: hdrOK && !!o.hdr, depth: o.depth });
       scene = mk(4, 4, { hdr: true, depth: 'texture' });
+      setupMSAA();
       post.scene = scene; post.depthTex = scene.depthTex;
       pre = mipTarget(); pre.resize(4, 4);
       tA = mk(2, 2, { hdr: true }); tB = mk(2, 2, { hdr: true }); paint = mk(4, 4, { hdr: true });
@@ -538,6 +629,15 @@ void main(){
       pUp = TW.glx.program(vs, FS_UP, 'post-bloom-up');
       pRays = TW.glx.program(vs, FS_RAYS, 'post-heart-rays');
       rayT = mk(2, 2, { hdr: true });
+      // TAA (display-space, 8-bit history with stochastic rounding: a float history costs ~2x the bandwidth on
+      // integrated GPUs); ?taa=0 turns it off
+      taa.want = !(TW.q.has('taa') && TW.qf('taa', 1) === 0);
+      if (taa.want) {
+        taa.comp = TW.glx.target(2, 2, { hdr: false, depth: false });
+        taa.hist = [TW.glx.target(2, 2, { hdr: false, depth: false }), TW.glx.target(2, 2, { hdr: false, depth: false })];
+        taa.prog = TW.glx.program(vs, FS_TAA, 'post-taa'); taa.out = TW.glx.program(vs, FS_TAA_OUT, 'post-taa-out');
+        taa.want = taa.prog.ok && taa.out.ok;
+      }
       // the variants for the starting quality level are compiled now; the others on first use (one-off)
       kuwahara(qLevel()); composite(params.painterly > 0.001 ? 1 : 0);
 
@@ -547,12 +647,16 @@ void main(){
     }
     function qLevel() { const q = TW.quality ? TW.quality.level | 0 : 1; return q < 0 ? 0 : q > 2 ? 2 : q; }
     function kuwahara(q) { return pKuwa[q] || (pKuwa[q] = TW.glx.program(TW.glsl.fsvs, kuwaharaFS(q), 'post-kuwahara-q' + q)); }
-    function composite(v) { return pComp[v] || (pComp[v] = TW.glx.program(TW.glsl.fsvs, compositeFS(v), 'post-composite-' + (v ? 'paint' : 'clean'))); }
+    // the composite samples every scene-resolution input un-jittered (uJit = this frame's TAA jitter, 0 without TAA)
+    const COMP_VS = 'layout(location=0) in vec2 aPos;\nout vec2 vUV;\nuniform vec2 uJit;\nvoid main(){ vUV = aPos*0.5+0.5 + uJit; gl_Position = vec4(aPos,0.0,1.0); }\n';
+    function composite(v) { return pComp[v] || (pComp[v] = TW.glx.program(COMP_VS, compositeFS(v), 'post-composite-' + (v ? 'paint' : 'clean'))); }
 
     function resize(cw, ch, scale) {
       canvasW = Math.max(2, cw | 0); canvasH = Math.max(2, ch | 0); sceneScale = scale > 0 ? scale : 1;
       const sw = Math.max(2, Math.round(canvasW * sceneScale)), sh = Math.max(2, Math.round(canvasH * sceneScale));
       scene.resize(sw, sh);
+      msaaResize(sw, sh);
+      if (taa.want) { taa.comp.resize(canvasW, canvasH); taa.hist[0].resize(canvasW, canvasH); taa.hist[1].resize(canvasW, canvasH); taa.valid = false; }
       post.scene = scene; post.depthTex = scene.depthTex;
       TW.env.setSceneSize(sw, sh);
       pre.resize(sw, sh); paint.resize(sw, sh);
@@ -568,6 +672,55 @@ void main(){
       }
     }
 
+    // ---- MSAA: the 3D scene is drawn into multisampled renderbuffers (colour + depth) and resolved into the ordinary
+    // scene texture / depth texture before post. Geometry edges (hull, sail, rigging, islands against the sky) come out
+    // smooth instead of stair-stepped; the shaders still run once per pixel, only edge pixels cost more.
+    // ?msaa=0|2|4|8. Falls back to no MSAA wherever the format is not multisample-renderable.
+    const msaa = { ok: false, on: false, n: 0, fbo: null, color: null, depth: null, w: 0, h: 0 };
+    function setupMSAA() {
+      const want = TW.q.has('msaa') ? TW.qf('msaa', 4) | 0 : 0;   // off by default: TAA cleans edges for ~1/8 of the cost on integrated GPUs
+      const max = gl.getParameter(gl.MAX_SAMPLES) | 0;
+      msaa.n = Math.min(want, max);
+      if (msaa.n < 2) return;
+      msaa.fbo = gl.createFramebuffer(); msaa.color = gl.createRenderbuffer(); msaa.depth = gl.createRenderbuffer();
+      msaa.ok = true; msaa.on = !TW.isSoftwareGL;
+      const plain = scene.bind;
+      scene.bindResolved = plain;
+      scene.bind = function () {
+        if (!msaa.ok || !msaa.on) return plain();
+        gl.bindFramebuffer(gl.FRAMEBUFFER, msaa.fbo); gl.viewport(0, 0, msaa.w, msaa.h);
+      };
+    }
+    function msaaResize(w, h) {
+      if (!msaa.ok || (w === msaa.w && h === msaa.h)) return;
+      msaa.w = w; msaa.h = h;
+      const fmt = scene.hdr ? gl.RGBA16F : gl.RGBA8;
+      gl.bindRenderbuffer(gl.RENDERBUFFER, msaa.color);
+      gl.renderbufferStorageMultisample(gl.RENDERBUFFER, msaa.n, fmt, w, h);
+      gl.bindRenderbuffer(gl.RENDERBUFFER, msaa.depth);
+      gl.renderbufferStorageMultisample(gl.RENDERBUFFER, msaa.n, gl.DEPTH_COMPONENT24, w, h);
+      gl.bindRenderbuffer(gl.RENDERBUFFER, null);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, msaa.fbo);
+      gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.RENDERBUFFER, msaa.color);
+      gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, msaa.depth);
+      if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE || gl.getError() !== gl.NO_ERROR) {
+        console.warn('[TW] MSAA target unsupported here: rendering without it');
+        msaa.ok = false;
+      }
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    }
+    function msaaResolve() {
+      if (!msaa.ok || !msaa.on) return;
+      gl.bindFramebuffer(gl.READ_FRAMEBUFFER, msaa.fbo);
+      gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, scene.fbo);
+      gl.blitFramebuffer(0, 0, msaa.w, msaa.h, 0, 0, scene.w, scene.h, gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT, gl.NEAREST);
+      gl.bindFramebuffer(gl.READ_FRAMEBUFFER, null); gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, null);
+    }
+    function taaOn() { return taa.want && taa.on; }
+    function setTAA(on) { taa.on = !!on; taa.valid = false; }
+    // the governor may switch MSAA off (or back on) as a quality step
+    function setMSAA(on) { if (!msaa.ok) return false; msaa.on = !!on; return true; }
+
     function begin() {
       scene.bind();
       gl.depthMask(true); gl.colorMask(true, true, true, true);
@@ -576,6 +729,7 @@ void main(){
     }
 
     function end() {
+      msaaResolve();
       const P = params, q = qLevel(), drawFS = TW.glx.drawFS;
       const pm = TW.saturate(+P.painterly || 0), bl = Math.max(0, +P.bloom || 0);
       const painted = pm > 0.001 && pPre.ok && pTensor.ok && pBlur.ok && pFlow.ok && kuwahara(q).ok;
@@ -639,10 +793,13 @@ void main(){
         }
       }
 
-      // ---- composite to the canvas ----
-      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      // ---- composite to the canvas (or, with TAA, to the un-jittered canvas-size buffer) ----
+      const useTAA = taaOn();
+      const J = TW.env.jitterUV;
+      if (useTAA) taa.comp.bind(); else gl.bindFramebuffer(gl.FRAMEBUFFER, null);
       gl.viewport(0, 0, TW.canvas.width, TW.canvas.height);
       let cp = composite(painted ? 1 : 0); if (!cp.ok && painted) cp = composite(0); cp.use();
+      cp.set2f('uJit', useTAA ? J[0] : 0, useTAA ? J[1] : 0);
       cp.setTex('uScene', 0, scene.tex).setTex('uBloom', 1, bloomTex || scene.tex);
       if (painted) cp.setTex('uPaint', 2, paint.tex).setTex('uFlow', 3, tA.tex).setTex('uPre', 4, pre.tex);
       cp.set4f('uP', +P.exposure || 0, bloomTex ? bl * (hdrOK ? 1 : 1.5) : 0, pm, P.vignette === undefined ? 1 : +P.vignette || 0);
@@ -652,6 +809,22 @@ void main(){
       cp.setTex('uRays', 5, rayGain > 0 ? rayT.tex : scene.tex).set4f('uRay', 0, 0, rayGain, ign);
       drawFS();
 
+      // ---- temporal accumulation, then out to the canvas ----
+      if (useTAA) {
+        const E = TW.env, W = TW.canvas.width, H = TW.canvas.height, src = taa.hist[taa.cur], dst = taa.hist[1 - taa.cur];
+        const valid = taa.valid && E.hasPrev && TW.stats.frames > 2;
+        dst.bind();
+        taa.prog.use().setTex('uCur', 0, taa.comp.tex).setTex('uHist', 1, src.tex).setTex('uDepth', 2, scene.depthTex);
+        taa.prog.setMat4('uInvVP', E.invVPNJ).setMat4('uPrevVP', E.prevVPNJ).setMat4('uBoatInv', E.boatInv).setMat4('uBoatPrev', E.boatPrev);
+        // base blend: fewer frames to converge at full resolution, more when upscaling (more detail to recover)
+        taa.prog.set4f('uT', J[0], J[1], valid ? 1 : 0, sceneScale >= 0.99 ? 0.12 : 0.09).set4f('uPx', 1 / W, 1 / H, W, H);
+        drawFS();
+        gl.bindFramebuffer(gl.FRAMEBUFFER, null); gl.viewport(0, 0, W, H);
+        taa.out.use().setTex('uTex', 0, dst.tex).set4f('uPx', 1 / W, 1 / H, W, H).set1f('uSharp', sceneScale >= 0.99 ? 0.35 : 0.8);
+        drawFS();
+        taa.cur = 1 - taa.cur; taa.valid = true;
+      }
+
       // ---- restore the agreed GL state; drop our textures from the low units ----
       for (let u = 5; u >= 0; u--) { gl.activeTexture(gl.TEXTURE0 + u); gl.bindTexture(gl.TEXTURE_2D, null); }
       gl.enable(gl.DEPTH_TEST); gl.depthFunc(gl.LEQUAL); gl.depthMask(true); gl.enable(gl.CULL_FACE); gl.cullFace(gl.BACK);
@@ -659,5 +832,5 @@ void main(){
 
     // compile (without using) the shader variants of another quality tier, e.g. behind the loading veil
     function precompile(q) { q = q < 0 ? 0 : q > 2 ? 2 : q | 0; kuwahara(q); composite(1); composite(0); }
-    const post = (TW.post = { init, resize, begin, end, precompile, scene: null, depthTex: null, params });
+    const post = (TW.post = { init, resize, begin, end, precompile, setMSAA, taaOn, setTAA, msaaInfo: () => (msaa.ok && msaa.on ? msaa.n : 0), scene: null, depthTex: null, params });
   })();
