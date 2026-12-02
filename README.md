@@ -39,6 +39,25 @@ python3 -m http.server 8000
 
 ---
 
+## Bản tối ưu (thư mục `app/`)
+
+`index.html` ở gốc repo là bản gốc một file, giữ nguyên. Bản tối ưu hiệu năng nằm trong `app/` (cùng game, tách module, build bằng Vite) và là bản được deploy lên Vercel: https://tidewright-steel.vercel.app
+
+```bash
+npm install
+npm run dev            # dev server
+npm run build          # -> dist/ (bản deploy)
+npm run build:single   # -> dist-single/tidewright.html (một file, mở trực tiếp từ đĩa)
+```
+
+Thay đổi chính so với bản gốc:
+- **TAA upscaling**: jitter Halton + reprojection theo depth và ma trận thuyền, variance clipping, làm nét RCAS — render cảnh ở độ phân giải thấp nhưng mép vẫn mịn, không vỡ hình.
+- **GPU governor**: đo thời gian GPU bằng timer query, tự hạ độ phân giải cảnh / mức chất lượng / 30 fps thay vì thu nhỏ canvas; frame pacing theo tần số màn hình; không render khi tạm dừng.
+- Sky vẽ sau cùng với depth test (6.2 → 2.8 ms), pre-compile shader, minify GLSL khi build (bundle ~143 KB gzip).
+- Tham số: `?taa=0` tắt TAA, `?msaa=4` bật MSAA (GPU rời), `?fps=` giới hạn fps, `#probe` hiện số liệu GPU.
+
+---
+
 ## Nội dung game
 
 ### Bối cảnh
