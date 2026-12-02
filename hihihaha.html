@@ -2304,7 +2304,7 @@ fan = mix(1.0, fan, smoothstep(0.02, 0.18, r));
 vec2 dl = (uL.xy - vUV)*vec2(uL.z, 1.0); float rl = dot(dl, dl);
 vec3 lampTerm = vec3(1.0, 0.86, 0.62)*(uL.w*vis/(1.0 + rl*11.0));
 o = vec4((mix(c, vec3(dot(c, LW)), 0.35)*fall + lampTerm)*fan, 1.0);
-}`,`post-heart-rays`),b=d(2,2,{hdr:!0}),E.want=!(e.q.has(`taa`)&&e.qf(`taa`,1)===0),E.want&&=(E.comp=e.glx.target(2,2,{hdr:!1,depth:!1}),E.hist=[e.glx.target(2,2,{hdr:!1,depth:!1}),e.glx.target(2,2,{hdr:!1,depth:!1})],E.prog=e.glx.program(x,`
+}`,`post-heart-rays`),b=d(2,2,{hdr:!0}),E.want=!(e.q.has(`taa`)&&e.qf(`taa`,1)===0)&&!e.isSoftwareGL,E.want&&=(E.comp=e.glx.target(2,2,{hdr:!1,depth:!1}),E.hist=[e.glx.target(2,2,{hdr:!1,depth:!1}),e.glx.target(2,2,{hdr:!1,depth:!1})],E.prog=e.glx.program(x,`
 #include <env>
 #include <noise>
 in vec2 vUV; out vec4 o;

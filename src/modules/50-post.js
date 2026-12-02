@@ -631,7 +631,7 @@ void main(){
       rayT = mk(2, 2, { hdr: true });
       // TAA (display-space, 8-bit history with stochastic rounding: a float history costs ~2x the bandwidth on
       // integrated GPUs); ?taa=0 turns it off
-      taa.want = !(TW.q.has('taa') && TW.qf('taa', 1) === 0);
+      taa.want = !(TW.q.has('taa') && TW.qf('taa', 1) === 0) && !TW.isSoftwareGL;   // (not on a CPU rasteriser: one more full-canvas pass)
       if (taa.want) {
         taa.comp = TW.glx.target(2, 2, { hdr: false, depth: false });
         taa.hist = [TW.glx.target(2, 2, { hdr: false, depth: false }), TW.glx.target(2, 2, { hdr: false, depth: false })];
